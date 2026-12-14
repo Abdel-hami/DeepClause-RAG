@@ -1,202 +1,159 @@
-import requests
+import html
+import json
 import os
-import gradio as gr
-from dotenv import load_dotenv
+import re
+import time
 
-# Load environment variables
-load_dotenv()
+import gradio as gr
+import requests
+
+
+def render_sources(sources):
+    cards = []
+    for source in sources:
+        escape = lambda value: html.escape(str(value if value is not None else "Unknown"), quote=True)
+        sid = escape(source["citation_id"])
+        cards.append(f'''<details class="source-card" id="source-{sid}">
+          <summary><span class="source-tag">{sid}</span> {escape(source.get("filename"))}
+          <span class="source-page">Page {escape(source.get("page"))}</span></summary>
+          <p class="source-meta">{escape(source.get("contract_type"))} · {escape(source.get("section_title"))}</p>
+          <p>{escape(source.get("preview", ""))}</p>
+          <small>Chunk {escape(source.get("chunk_id"))}</small></details>''')
+    return '<div class="source-list">' + "".join(cards) + "</div>" if cards else "<p>No source excerpts returned.</p>"
+
+
+def link_citations(answer):
+    return re.sub(r"[\[\u3010\uff3b](S\d+)[\]\u3011\uff3d]", r"[\1](#source-\1)", answer)
+
+
+def read_events(response):
+    event, data = "message", []
+    for line in response.iter_lines(chunk_size=1, decode_unicode=True):
+        if not line:
+            if data:
+                yield event, json.loads("\n".join(data))
+            event, data = "message", []
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].strip())
+
+
+def process_query(query, filename=""):
+    # Untouched optional Gradio textboxes can supply None rather than an empty string.
+    query, filename = (query or "").strip(), (filename or "").strip()
+    if not query:
+        yield "", "", "Enter a contract question to begin."
+        return
+    yield "", "", "Searching contracts…"
+    answer, sources, done = "", [], False
+    endpoint = os.getenv("API_URI", "http://localhost:8000/query").rstrip("/")
+    if not endpoint.endswith("/stream"):
+        endpoint += "/stream"
+    headers = {"Accept": "text/event-stream"}
+    if os.getenv("API_KEY"):
+        headers["X-API-Key"] = os.environ["API_KEY"]
+    body = {"query": query, "top_k": 6,
+            "filters": {"source_file": filename} if filename else {}}
+    try:
+        with requests.post(endpoint, json=body, headers=headers, stream=True, timeout=(5, 60)) as response:
+            response.encoding = "utf-8"
+            if not response.ok:
+                message = response.json().get("detail", "The request could not be completed.")
+                if not isinstance(message, str):
+                    message = "Check the question and document filter."
+                retry = response.headers.get("Retry-After")
+                yield "", "", message + (f" Retry in {retry} seconds." if retry else "")
+                return
+            updated = 0.0
+            for event, data in read_events(response):
+                if event == "sources":
+                    sources = data["sources"]
+                elif event == "token":
+                    answer += data["text"]
+                    if time.monotonic() - updated < .05:
+                        continue
+                    updated = time.monotonic()
+                elif event == "error":
+                    retry = data.get("retry_after")
+                    status = "Incomplete response. " + data["message"]
+                    if retry:
+                        status += f" Retry in {retry} seconds."
+                    yield link_citations(answer), render_sources(sources), status
+                    return
+                elif event == "done":
+                    done = True
+                    timings, usage = data.get("timings", {}), data.get("usage", {})
+                    status = f"Complete · {timings.get('end_to_end_seconds', 0):.2f}s · {len(data['sources'])} excerpts"
+                    if usage.get("total_tokens") is not None:
+                        status += f" · {usage['total_tokens']:,} tokens"
+                    if data.get("citation_warnings"):
+                        status += " · " + " ".join(data["citation_warnings"])
+                    yield link_citations(data["answer"]), render_sources(data["sources"]), status
+                    return
+                yield link_citations(answer), render_sources(sources), "Reviewing evidence and drafting answer…"
+        if not done:
+            yield link_citations(answer), render_sources(sources), "Connection ended before the answer completed. Please retry."
+    except requests.Timeout:
+        yield link_citations(answer), render_sources(sources), "The request timed out. Please retry with a narrower question."
+    except (requests.RequestException, ValueError, KeyError):
+        yield link_citations(answer), render_sources(sources), "Unable to complete the request. Check the API connection and try again."
+
+
+CSS = """
+.gradio-container {max-width:1160px!important; margin:auto!important; font-family:Inter,Arial,sans-serif!important}
+.brand {padding:32px 0 16px; border-bottom:1px solid #dce3ed; margin-bottom:20px}
+.brand .eyebrow {color:var(--body-text-color-subdued,#426285); font-size:12px; font-weight:700; letter-spacing:2px}
+.brand h1 {font-size:38px; letter-spacing:-1.5px; margin:8px 0; color:var(--body-text-color,#132b47)}
+.brand p {font-size:16px; color:var(--body-text-color-subdued,#52667c); max-width:640px; line-height:1.6}
+#answer {min-height:180px; line-height:1.8; padding:20px; border:1px solid #dce3ed; border-radius:12px}
+#status {min-height:28px; font-size:13px; color:#52667c}
+.source-list {display:grid; grid-template-columns:1fr; gap:12px}
+.source-card {border:1px solid #dce3ed; border-radius:10px; padding:16px; overflow-wrap:anywhere; background:var(--background-fill-primary,#fff); color:var(--body-text-color,#213b55)}
+.source-card summary {cursor:pointer; font-weight:600; font-size:13px; line-height:1.7}
+.source-card p {line-height:1.7; white-space:pre-wrap; font-size:13px}
+.source-tag {display:inline-block; padding:2px 7px; margin-right:5px; border-radius:5px; color:#2459a6; background:#eaf1fc}
+.source-page {display:block; margin-top:5px; color:var(--body-text-color-subdued,#52667c); font-weight:400}
+.source-meta,.source-card small {color:var(--body-text-color-subdued,#52667c); font-size:12px}
+.source-card:target {border:2px solid #2459a6}
+@media(max-width:640px) {.brand {padding-top:16px}.brand h1 {font-size:30px} #answer {padding:12px}.source-card {padding:12px}}
+"""
+
+
+def create_interface():
+    with gr.Blocks(title="DeepClause | Contract Intelligence") as demo:
+        gr.HTML('''<header class="brand"><div class="eyebrow">CONTRACT INTELLIGENCE</div>
+            <h1>DeepClause</h1><p>Find the clause. Understand the obligation.<br>
+            Ask a question and inspect the contract evidence behind the answer.</p></header>''')
+        with gr.Row():
+            with gr.Column(scale=3):
+                question = gr.Textbox(label="Your question", lines=3, max_lines=6,
+                    placeholder="What are the termination rights and notice requirements?")
+                with gr.Accordion("Focus on a contract", open=False):
+                    filename = gr.Textbox(label="Exact PDF filename (optional)",
+                        placeholder="Agreement.PDF")
+                button = gr.Button("Analyze contracts", variant="primary")
+                status = gr.Markdown("Ready when you are.", elem_id="status")
+                gr.Markdown("### Answer")
+                answer = gr.Markdown("Your analysis will appear here, with citations to the excerpts.",
+                                     sanitize_html=True, elem_id="answer")
+            with gr.Column(scale=2, min_width=280):
+                gr.Markdown("### Source evidence\nSelect an excerpt to review the exact wording and page.")
+                sources = gr.HTML("<p>Source excerpts will appear after a search.</p>")
+        gr.Markdown("Answers reflect retrieved excerpts. Review the cited contract text before making a legal decision.")
+        for trigger in [button.click, question.submit]:
+            trigger(process_query, [question, filename], [answer, sources, status],
+                    concurrency_limit=1, concurrency_id="contract-query", show_progress="minimal")
+    return demo
+
 
 def run_gradio():
-    API_URI = os.getenv("API_URI", "YOUR_API_ENDPOINT_HERE") 
-    
-    def process_query(query):
-        try:
-            response = requests.post(API_URI, json={"query": query, "top_k": 10})
-            response.raise_for_status()
-            result = response.json()
-            
-            answer_text = result.get("answer", "No analysis available.")
-            sources_list = result.get("sources", [])
+    create_interface().queue().launch(server_name=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")), css=CSS,
+        theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"))
 
-            # --- Legal Analysis: Modern Monochrome Glass Card ---
-            modern_answer = f"""
-            <div class="analysis-card">
-                <div class="analysis-glow"></div>
-                <div class="analysis-content">
-                    {answer_text}
-                </div>
-            </div>
-            """
-
-            # --- Source Intelligence: Latest Dossier Design (Monochrome) ---
-            resources_html = "<div class='sources-container'>"
-            for src in sources_list:
-                file_name = src.get("filename", "Unknown Document")
-                ctype = src.get("contract_type", "N/A")
-                p1, p2 = src.get("party_1", "N/A"), src.get("party_2", "N/A")
-                law = src.get("governing_law", "N/A")
-                agr_date = src.get("agreement_date_human_display", "Unknown")
-                eff = src.get("effective_date_human_display", "Unknown")
-                exp = src.get("expiration_date_human_display", "Unknown")
-                notice = src.get("notice_period_to_terminate", "Unknown")
-
-                resources_html += f"""
-                <div class="dossier-card">
-                    <div class="dossier-accent"></div>
-                    <div class="dossier-header">
-                        <span class="file-tag">DOCUMENT NAME</span>
-                    </div>
-                    
-                    <h3 class="file-name">{file_name}</h3>
-                    
-                    <div class="dossier-stats">
-                        <div class="stat-box"><label>CONTRACT TYPE</label> <span>{ctype}</span></div>
-                        <div class="stat-box"><label>PRIMARY PARTIES</label> <span>{p1} <i class="accent-plus">+</i> {p2}</span></div>
-                        <div class="stat-box"><label>GOVERNING LAW</label> {law}</span></div>
-                        <div class="stat-box"><label>AGREEMENT DATE</label> <span>{agr_date}</span></div>
-                        <div class="stat-box"><label>EFFECTIVE DATE</label> <span>{eff}</span></div>
-                        <div class="stat-box"><label>EXPIRATION DATE</label> <span>{exp}</span></div>
-                        <div class="stat-box"><label>NOTICE PERIOD TO TERMINATE</label> <span>{notice}</span></div>
-                    </div>
-                </div>
-                """
-            resources_html += "</div>"
-            
-            return modern_answer, resources_html
-
-        except Exception as e:
-            return f"<div class='analysis-card' style='border-color: #ff4b4b;'>⚠️ System Error: {str(e)}</div>", ""
-
-    # --- Senior Designer Custom CSS ---
-    custom_css = """
-    @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;700&family=JetBrains+Mono:wght@500&display=swap');
-
-    :root {
-        --emerald: #00f5d4;
-        --blue: #4facfe;
-        --dark-bg: #050914;
-        --glass-bg: rgba(255, 255, 255, 0.03);
-    }
-
-    .gradio-container { background-color: var(--dark-bg) !important; font-family: 'Outfit', sans-serif !important; }
-
-    /* Synchronized Search Bar */
-    #input-row { align-items: stretch !important; gap: 10px !important; }
-    #input-box textarea {
-        background: var(--glass-bg) !important;
-        border: 1px solid rgba(255, 255, 255, 0.08) !important;
-        color: white !important;
-        border-radius: 12px !important;
-        padding: 18px !important;
-        height: 60px !important;
-        font-size: 1rem !important;
-    }
-
-    .analyze-btn { 
-        height: 60px !important;
-        background: linear-gradient(135deg, var(--blue), var(--emerald)) !important; 
-        border: none !important; 
-        color: var(--dark-bg) !important; 
-        font-weight: 800 !important; 
-        border-radius: 12px !important;
-        letter-spacing: 1px;
-    }
-
-    /* MONOCHROME TAB SYSTEM (Orange Removed) */
-    .tabs .tab-nav { border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important; }
-    .tabs .tab-nav button { color: #4b5563 !important; font-weight: 700 !important; border-bottom: 2px solid transparent !important; background: transparent !important; }
-    
-    /* FIX: Active tab and bar is now WHITE */
-    .tabs .tab-nav button.selected { 
-        color: white !important; 
-        border-bottom: 2px solid white !important; 
-        text-shadow: 0 0 10px rgba(255, 255, 255, 0.4) !important;
-    }
-
-    /* LEGAL ANALYSIS: Modern Glass Panel */
-    .analysis-card {
-        background: var(--glass-bg);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 16px;
-        padding: 30px;
-        position: relative;
-        overflow: hidden;
-        margin-top: 10px;
-    }
-    .analysis-glow {
-        position: absolute;
-        top: 0; left: 0; width: 3px; height: 100%;
-        background: linear-gradient(to bottom, var(--blue), var(--emerald));
-        opacity: 0.4;
-    }
-    .analysis-content { color: white !important; line-height: 1.7; font-size: 1.1rem; }
-    .analysis-content strong { color: white !important; font-weight: 700; border-bottom: 1px solid rgba(255,255,255,0.2); }
-
-    /* SOURCE DOSSIER CARDS (Monochrome White Highlights) */
-    .sources-container { display: flex; flex-direction: column; gap: 20px; padding-top: 15px; }
-    .dossier-card {
-        background: var(--glass-bg);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 20px;
-        padding: 30px;
-        position: relative;
-    }
-    .dossier-accent {
-        position: absolute;
-        top: 25%; left: 0; width: 3px; height: 50%;
-        background: var(--blue);
-    }
-    .file-tag { font-size: 0.75em; font-weight: 800; color: #4b5563; letter-spacing: 2px; }
-    .file-name { color: white; margin: 10px 0 25px 0; font-size: 1.2em; font-weight: 700; line-height: 1.4; }
-
-    /* Data Alignment Styles */
-    .dossier-stats { display: flex; flex-direction: column; gap: 12px; }
-    .stat-box { display: flex; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
-    .stat-box label { 
-        width: 280px; 
-        color: #4b5563; 
-        font-family: 'Outfit'; 
-        font-size: 0.75rem; 
-        font-weight: 800; 
-        text-transform: uppercase;
-        flex-shrink: 0;
-    }
-
-    .highlight-emerald { color: var(--emerald) !important; font-weight: 700; }
-    .accent-plus { color: var(--emerald); font-style: normal; margin: 0 4px; }
-
-    footer { display: none !important; }
-    """
-
-    with gr.Blocks(css=custom_css, title="DEEP CLAUSE • LEGAL INTELLIGENCE") as demo:
-        with gr.Column():
-            gr.HTML("""
-                <div style="text-align: center; padding: 35px 0;">
-                    <h1 style="color: white; font-size: 3em; font-weight: 900; margin: 0; letter-spacing: -2px;">
-                        DEEP<span style="color: #4facfe;">CLAUSE</span>
-                    </h1>
-                    <p style="color: #6b7280; font-size: 1.2em; margin-top: 10px;">Advanced RAG for Legal & Sales Analysis</p>
-                </div>
-            """)
-            
-            with gr.Row(elem_id="input-row"):
-                user_query = gr.Textbox(
-                    show_label=False, 
-                    placeholder="Enter query to analyze legal documents...", 
-                    scale=4, elem_id="input-box", container=False
-                )
-                submit_btn = gr.Button("RUN ANALYSIS", scale=1, elem_classes="analyze-btn")
-
-            with gr.Tabs(elem_classes="tabs"):
-                with gr.TabItem("Legal Analysis"):
-                    output_answer = gr.HTML()
-                
-                with gr.TabItem("Source Intelligence"):
-                    output_resources = gr.HTML()
-
-        submit_btn.click(fn=process_query, inputs=user_query, outputs=[output_answer, output_resources])
-
-    demo.launch()
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+    load_dotenv()
     run_gradio()

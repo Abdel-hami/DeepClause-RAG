@@ -13,3 +13,5 @@ data/*
 .env
 golden_dataset.json
 qdrant_storage/
+evals/results/*
+!evals/results/audit_comparison.json

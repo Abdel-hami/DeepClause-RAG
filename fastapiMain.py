@@ -1,47 +1,38 @@
-from  contextlib import asynccontextmanager
+import logging
+from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
 from api.routers import query
-from fastapi.middleware.cors import CORSMiddleware
 from pipeline import RAGPipeline
 
-import logging
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
-
-logger = logging.getLogger(__name__)
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 
 
 @asynccontextmanager
-async def lifespan(app:FastAPI):
-    """ Initialize heavy objects once at startup and store them in app.state
-    so every request can reuse them without re-loading models."""
-    logger.info("stating up Contract Intelligence Platform")
+async def lifespan(app):
     app.state.ragPipeline = RAGPipeline()
-    logger.info("pipeline loaded successfully, API READY")
-    #In FastAPI, the lifespan context manager must use the yield keyword to separate the "startup" logic from the "shutdown" logic.
     yield
-    logger.info("Shutting down...")           
-
-## main app
+    app.state.ragPipeline.search.client.close()
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(
-        title="Contract Intelligence Platform",
-        description="RAG-powered contract Q&A API",
-        version="1.0.0",
-        lifespan=lifespan
-    )
-# CORS — restrict in production to your frontend domain
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )    
+def create_app():
+    app = FastAPI(title="DeepClause — Contract Intelligence", version="1.1.0", lifespan=lifespan)
     app.include_router(query.router)
+
+    @app.get("/health")
+    def health():
+        try:
+            search = app.state.ragPipeline.search
+            exists = search.client.collection_exists(search.collection_name)
+            return JSONResponse({"status": "ready" if exists else "ingestion_required"}, status_code=200 if exists else 503)
+        except Exception:
+            return JSONResponse({"status": "database_unavailable"}, status_code=503)
+
     return app
+
 
 app = create_app()

@@ -1,84 +1,65 @@
-from datasets import load_dataset
-from sympy import re
-from pipeline import RAGPipeline
-import time
-import random
+"""Collect new answers without changing the frozen questions or references."""
+import argparse
+import hashlib
 import json
-import logging
-from qdrant_client import models
+import time
+from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
-# def load_cuad_qa_flat(json_path:str, n_samples):
-#     logger.info("Start converting cuad_qa to flat dataset...")
-#     with open(json_path, "r", encoding="utf-8") as f:
-#         data = json.load(f)
-
-#     flat_data = []
-
-#     for doc in data["data"]:
-#         title = doc.get("title", "")
-#         # NORMALIZE: Keep only alphanumeric and spaces to help matching
-#         search_friendly_title = "".join([char if char.isalnum() else " " for char in str(title)]).strip()
-#         # Remove double spaces
-#         search_friendly_title = " ".join(search_friendly_title.split())       
-#         for para in doc["paragraphs"]:
-#             context = para.get("context", "")
-
-#             for qa in para["qas"]:
-#                 if qa.get("is_impossible", False):
-#                     continue
-
-#                 answers = qa.get("answers", [])
-#                 if not answers:
-#                     continue
-
-#                 flat_data.append({
-#                     "question": qa["question"],
-#                     "ground_truth": answers[0]["text"],
-#                     "context": context,
-#                     "source_title":search_friendly_title
-#                 })
-
-#     logger.info("Converting cuad_qa to flat dataset Done Successfully")
-
-#     random.seed(42)
-#     return random.sample(flat_data, min(n_samples, len(flat_data)))
+from dotenv import load_dotenv
 
 
-def build_golden_dataset():
+def dataset_hash(rows):
+    pairs = [(r["question"], r.get("ground_truth", "")) for r in rows]
+    return hashlib.sha256(json.dumps(pairs, ensure_ascii=True).encode()).hexdigest()
 
+
+def build_golden_dataset(dataset, output, top_k=6, request_interval=0):
+    from pipeline import RAGPipeline
+    rows = json.loads(Path(dataset).read_text(encoding="utf-8"))
     pipeline = RAGPipeline()
-
-    with open("evals/golden_dataset.json", "r") as f:
-        cuad = json.load(f)
-    # cuad = load_cuad_qa_flat(json_path=json_path, n_samples=n_samples)
-
-    golden = []
-
-    for i, row in enumerate(cuad):
-        logger.info(f"Processing {i+1}/{len(cuad)}: {row['question']}")
-
-
+    digest = dataset_hash(rows)
+    results = []
+    for i, row in enumerate(rows):
+        started = time.perf_counter()
+        retrieved = None
+        sample = {"question": row["question"], "ground_truth": row.get("ground_truth", "")}
         try:
-            result = pipeline.run(row["question"],top_k=8)
-            answer = pipeline.llm.generate_response(
-                result["rewritten_query"], result["chunks"]
-            )
-            time.sleep(5)
-            golden.append(
-                {
-                    "question": row["question"],
-                    "ground_truth": row["ground_truth"],
-                    "answer": answer["answer"],
-                    "retrieved_contexts": [c["text"] for c in result["chunks"]]
-                }
-            )
+            retrieved = pipeline.run(row["question"], top_k=top_k)
+            generation_start = time.perf_counter()
+            answer = pipeline.llm.generate_response(row["question"], retrieved["chunks"])
+            sample.update(answer)
+            sample["retrieved_contexts"] = [c["text"] for c in retrieved["chunks"]]
+            sample["timings"] = {**retrieved["timings"],
+                "generation_seconds": time.perf_counter() - generation_start,
+                "end_to_end_seconds": time.perf_counter() - started}
+        except Exception as exc:
+            sample["error"] = {"type": type(exc).__name__, "status": getattr(exc, "status_code", None)}
+            sample["timings"] = {"end_to_end_seconds": time.perf_counter() - started}
+            if retrieved is not None:
+                sample["retrieved_contexts"] = [c["text"] for c in retrieved["chunks"]]
+                sample["timings"].update(retrieved["timings"])
+                sample["timings"]["generation_seconds"] = time.perf_counter() - generation_start
+        results.append(sample)
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        Path(output).write_text(json.dumps({"dataset_hash": digest, "top_k": top_k,
+            "rows": results}, indent=2, ensure_ascii=True), encoding="utf-8")
+        print(f"{i + 1}/{len(rows)} {'failed' if 'error' in sample else 'complete'}", flush=True)
+        delay = request_interval - (time.perf_counter() - started)
+        if delay > 0 and i < len(rows) - 1:
+            time.sleep(delay)
+    pipeline.search.client.close()
+    return results
 
-        except Exception as e:
-            logger.error(f"skipped: {e}")
-            continue
 
-    return golden
-
-
+if __name__ == "__main__":
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", default="evals/golden_dataset_ragas_ready.json")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--top-k", type=int, default=6)
+    parser.add_argument("--request-interval", type=float, default=0,
+                        help="Minimum seconds between samples, outside measured query latency")
+    args = parser.parse_args()
+    results = build_golden_dataset(args.dataset, args.output, args.top_k, args.request_interval)
+    if any(row.get("error") for row in results):
+        raise SystemExit(1)

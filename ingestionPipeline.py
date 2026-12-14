@@ -12,5 +12,16 @@ class IngestionPipeline:
         documents = load_all_document(data_dir)
         documents = enrich_metadata(documents=documents, data_csv_path=data_csv_path)
         chunks = chunk_contract_documents(documents=documents)
-        self.qdrantStore.embedde_chunks_and_store(chunks)
+        return self.qdrantStore.embedde_chunks_and_store(chunks)
+
+
+if __name__ == "__main__":
+    import argparse
+    from dotenv import load_dotenv
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Ingest contract PDFs and CUAD metadata")
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--metadata-csv", required=True)
+    args = parser.parse_args()
+    print(f"Stored {IngestionPipeline().run(args.data_dir, args.metadata_csv)} chunks")
 

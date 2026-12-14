@@ -1,56 +1,41 @@
-# pipeline.py
+"""Retrieval orchestration shared by API, CLI and evaluation."""
+from time import perf_counter
 
-from retrieval.query_rewriter import QueryRewriting
-from retrieval.hybridSearch  import HybridSearch
-from retrieval.filters        import get_filter_from_query
-from retrieval.reranker       import Reranker
-from generation.llm_client    import LLMClient
-from fastapi                  import HTTPException
+from retrieval.hybridSearch import HybridSearch
+from retrieval.filters import get_filter_from_query, get_search_query
+from retrieval.reranker import Reranker
+from generation.llm_client import LLMClient
 
 
 class RAGPipeline:
-    """
-    Encapsulates the full RAG pipeline.
-    Initialized once at startup, reused for every request.
-    """
-
     def __init__(self):
-        self.rewriter = QueryRewriting()
-        self.search   = HybridSearch()
-        self.reranker = Reranker() 
-        self.llm      = LLMClient()
+        self.search = HybridSearch()
+        self.reranker = Reranker()
+        self.llm = LLMClient()
 
-    def run(self, query: str, top_k: int = 10) -> dict:
-        """
-        Full RAG pipeline — no FastAPI dependency.
-        Can be called from API, CLI, tests, anywhere.
-        """
+    def run(self, query: str, top_k: int = 6, metadata_filters: dict | None = None) -> dict:
+        started = perf_counter()
+        filters = get_filter_from_query(query, metadata_filters)
+        search_query = get_search_query(query)
+        if not search_query.strip(" ,.:;?!"):
+            raise ValueError("Include a contract question alongside the filename")
+        results = self.search.hybrid_search_with_rrf(search_query, filters, limit=max(20, top_k))
+        searched = perf_counter()
+        reranked = self.reranker.rerank(search_query, results, top_n=top_k)
+        chunks = self.llm.prepare_chunks(reranked)
+        finished = perf_counter()
+        return {"chunks": chunks, "timings": {
+            "search_seconds": searched - started,
+            "rerank_seconds": finished - searched,
+            "retrieval_seconds": finished - started,
+        }}
 
-        # 1 — rewrite
-        rewritten = self.rewriter.rewrite_query(query)
-
-        # 2 — filters from original query
-        qdrant_filters = get_filter_from_query(query)
-
-        # if manual_filter:
-        #     results = self.search.hybrid_search_with_rrf(rewritten,manual_filter)
-        # else:
-        #     results = self.search.hybrid_search_with_rrf(rewritten,qdrant_filters)
-
-        results = self.search.hybrid_search_with_rrf(rewritten,qdrant_filters)
-        # 3 — hybrid search
-        if not results:
-            raise HTTPException(
-                status_code=404,
-                detail="No relevant contracts found."
-            )
-
-        # 4 — rerank
-        reranked = self.reranker.rerank(query, results, top_n=top_k)
-
-        # 5 — convert to chunks
-        chunks = self.llm.reranked_to_chunks(reranked)
-
-        return {"rewritten_query": rewritten, "chunks": chunks}
-    
-
+    def answer(self, query: str, top_k: int = 6, metadata_filters: dict | None = None) -> dict:
+        started = perf_counter()
+        retrieved = self.run(query, top_k, metadata_filters)
+        generated = perf_counter()
+        result = self.llm.generate_response(query, retrieved["chunks"])
+        result["timings"] = {**retrieved["timings"],
+            "generation_seconds": perf_counter() - generated,
+            "end_to_end_seconds": perf_counter() - started}
+        return result

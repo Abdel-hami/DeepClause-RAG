@@ -23,10 +23,10 @@ data/
 notebook/
 *.ipynb
 rag_evaluation.ipynb
-evals/
+evals/results/
 
 # Qdrant storage (mount as volume)
 qdrant_storage/
 
 
-main.py
+learning_langraph.py
