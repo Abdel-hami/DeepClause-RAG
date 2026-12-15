@@ -31,13 +31,24 @@ Question + optional explicit metadata filters
 
 ## Run with Docker Compose
 
+For a fresh checkout of the default `master` branch:
+
+```powershell
+git clone https://github.com/Abdel-hami/DeepClause-RAG.git
+Set-Location DeepClause-RAG
+```
+
 Copy `.env.example` to `.env` and set `GROQ_API_KEY`. Set `OPENAI_API_KEY` for
 evaluation; `COHERE_API_KEY` is optional. Never commit `.env`. `API_KEY`, when set,
 protects both query endpoints; the Gradio server supplies it without exposing it
 to the browser.
 
+For an existing checkout, keep your `.env` and `qdrant_storage/`, update `master`,
+and rebuild. Compare new settings with `.env.example` instead of overwriting your
+configured environment file.
+
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 # Edit .env locally, then:
 docker compose up -d --build
 docker compose ps
@@ -237,7 +248,10 @@ is the latest release. Review future upgrades against the same frozen dataset.
 
 ## Audit and change record — 2026-12-14
 
-Baseline revision: `cf64fad`. Branch: `improve/deepclause-rag-audit`.
+Baseline revision: `cf64fad`. Audited implementation: `338cfd5`, originally
+developed on `improve/deepclause-rag-audit` and merged into the default `master`
+branch on 2026-12-15. The measurements below remain the 2026-12-14 audit results.
+
 The architecture review found clear module boundaries worth retaining. The main
 boundary defects were the pipeline raising HTTP exceptions, citation identity
 being discarded before generation, inferred filters having authority over document
@@ -411,7 +425,8 @@ Final locked-image validation passed:
   from image size. Cold downloads were network-limited; a final source rebuild
   reused the locked dependency layer and completed in about five seconds.
 
-The application is left running at [localhost:7860](http://localhost:7860).
+After starting the Compose services, open the application at
+[localhost:7860](http://localhost:7860).
 
 ## Data and limits
 
